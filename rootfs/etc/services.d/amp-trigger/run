@@ -12,6 +12,7 @@ PULSE_SOCKET="${PULSE_RUNTIME_PATH:-/tmp/pulse}/native"
 SINK="${AMP_TRIGGER_SINK:-audio_output}"
 LINE="${AMP_TRIGGER_GPIO:-17}"
 IDLE="${AMP_TRIGGER_IDLE_SECONDS:-60}"
+ON="${AMP_TRIGGER_ON_SECONDS:-8}"
 INTERVAL="${AMP_TRIGGER_INTERVAL:-2}"
 CONSUMER=homophony-amp-trigger
 
@@ -96,7 +97,7 @@ playing() {
     | jq -e --arg sink "${SINK}" 'any(.[]; .name == $sink and .state == "RUNNING")' >/dev/null 2>&1
 }
 
-echo "amp-trigger active: ${CHIP} line ${LINE} follows sink ${SINK}, amp off after ${IDLE}s idle"
+echo "amp-trigger active: ${CHIP} line ${LINE} follows sink ${SINK}, amp on after ${ON}s playback, off after ${IDLE}s idle"
 
 if ! drive 0; then
   echo "Could not drive ${CHIP} line ${LINE} — is the chip mapped into the container and the line free?"
@@ -105,24 +106,40 @@ if ! drive 0; then
 fi
 
 last_play=0
+first_play=0
 
 while true; do
   now="$(date +%s)"
   if playing; then
+    [ "${first_play}" != 0 ] || first_play="${now}"
     last_play="${now}"
+  else
+    first_play=0
   fi
 
-  # Immediate on, delayed off: the level only drops once a full idle window has
-  # passed with no playback, so gaps between tracks never cycle the relay.
+  # Delayed on, delayed off. Switching on needs ON seconds of *uninterrupted*
+  # playback, because a RUNNING sink on its own is not proof that audio is
+  # flowing: every time snapclient reconnects to the server it opens PulseAudio
+  # straight away and only gives up once "No chunk received for 5000ms", so an
+  # idle stream still parks the sink in RUNNING for ~5s. A WiFi roam or a failed
+  # time sync therefore used to power the amp up for a full idle window with
+  # nothing to play. ON must stay comfortably above that 5s blip; 0 restores the
+  # old switch-on-first-poll behaviour. Switching off is the one-sided
+  # hysteresis: the level only drops after a full idle window with no playback,
+  # so gaps between tracks never cycle the relay.
   want=0
-  if (( now - last_play < IDLE )); then
+  if [ "${level}" = "1" ]; then
+    if (( now - last_play < IDLE )); then
+      want=1
+    fi
+  elif (( first_play > 0 && now - first_play >= ON )); then
     want=1
   fi
 
   if [ "${want}" != "${level}" ]; then
     if drive "${want}"; then
       if [ "${want}" = "1" ]; then
-        echo "Amp on (playback on ${SINK})"
+        echo "Amp on (playback on ${SINK} for ${ON}s)"
       else
         echo "Amp off (idle ${IDLE}s)"
       fi
