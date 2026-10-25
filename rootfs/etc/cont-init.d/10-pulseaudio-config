@@ -137,6 +137,36 @@ ${MPD_SINK_CONFIG}
 }
 EOF
 
+# libupnpp chooses a network interface by itself when none is configured, and on
+# these hosts it chooses wrong: it takes the lowest-indexed interface that has an
+# address, which on the Pi endpoints is docker0 (ifindex 3) and not wlan0
+# (ifindex 4). Both rooms were announcing themselves at 172.17.0.1, so no control
+# point on the LAN could see them; the x86 server worked only by luck, with eno1
+# at ifindex 2 ahead of docker0 at 11. Name the interface explicitly instead:
+# UPNP_IFACE when set, otherwise whichever one carries the default route.
+#
+# The route has to exist by the time this runs, because the renderers are
+# configured once here and libupnpp binds once at startup. On the Pis WiFi
+# associates after Docker has started the container, so wait briefly for it.
+upnp_iface="${UPNP_IFACE:-}"
+if [ -z "${upnp_iface}" ] && is_truthy "${ENABLE_UPNP:-1}"; then
+  for _ in {1..100}; do
+    upnp_iface="$(ip -4 route show default 2>/dev/null |
+      awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+    [ -z "${upnp_iface}" ] || break
+    echo "Waiting for a default route to pick the UPnP interface..."
+    sleep 0.2
+  done
+fi
+
+if [ -n "${upnp_iface}" ]; then
+  echo "UPnP interface: ${upnp_iface}"
+  UPNP_IFACE_CONFIG="upnpiface = ${upnp_iface}"
+else
+  echo "UPnP interface: none found — leaving the choice to libupnpp, which may announce on the wrong network"
+  UPNP_IFACE_CONFIG=""
+fi
+
 cat > /etc/upmpdcli.conf <<EOF
 upnpav = 1
 openhome = 0
@@ -149,6 +179,7 @@ ownqueue = 1
 cachedir = /var/lib/homophony/upmpdcli/cache
 pidfile = /run/upmpdcli.pid
 plgmicrohttpport = 49149
+${UPNP_IFACE_CONFIG}
 EOF
 
 cat > /etc/snapserver.conf <<EOF
@@ -200,4 +231,5 @@ ownqueue = 1
 cachedir = /var/lib/homophony/upmpdcli-multiroom/cache
 pidfile = /run/upmpdcli-multiroom.pid
 plgmicrohttpport = 49150
+${UPNP_IFACE_CONFIG}
 EOF

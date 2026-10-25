@@ -6,6 +6,31 @@ if [ "${ENABLE_SNAPSERVER:-0}" != "1" ] || [ "${ENABLE_UPNP:-1}" != "1" ]; then
   exec sleep infinity
 fi
 
+# libupnpp binds, and fixes the address it announces, once at startup — so the
+# interface named in the config has to be up with an address before upmpdcli is
+# exec'd, or the renderer comes up advertising something nothing can reach. On
+# the Pi endpoints WiFi associates after Docker has started the container. s6
+# restarting this service on exit is the retry.
+upnp_iface="$(awk -F'[[:space:]]*=[[:space:]]*' \
+  '/^upnpiface[[:space:]]*=/ { print $2; exit }' /etc/upmpdcli-multiroom.conf)"
+if [ -n "${upnp_iface}" ]; then
+  iface_ready=0
+  for _ in {1..150}; do
+    if ip -4 -o addr show dev "${upnp_iface}" 2>/dev/null | grep -q inet; then
+      iface_ready=1
+      break
+    fi
+
+    echo "Waiting for an IPv4 address on ${upnp_iface}..."
+    sleep 0.2
+  done
+
+  if [ "${iface_ready}" != "1" ]; then
+    echo "Timed out waiting for an IPv4 address on ${upnp_iface}"
+    exit 1
+  fi
+fi
+
 mpd_ready=0
 for _ in {1..100}; do
   if { exec 3<>/dev/tcp/127.0.0.1/6601; } 2>/dev/null; then
