@@ -10,6 +10,20 @@
 #UNPIN_AFTER=6
 #REBOOT_AFTER=9
 
+# The fifth check: inbound multicast and broadcast, which is all a stale group
+# key takes away -- the other four checks are unicast and pass right through it.
+# Its ladder is separate and cheaper: re-associate (which installs a fresh GTK),
+# and reload the driver only if that did not help. It never reboots.
+# MCAST_MIN_PKTS is how many inbound group-addressed IP packets a tick must see
+# to count as healthy; one is plenty, since even a quiet LAN carries the router's
+# own mDNS and IGMP queries. Set MCAST_CHECK=0 to turn the check off.
+#MCAST_CHECK=1
+#MCAST_MIN_PKTS=1
+# Shortest window worth judging; two runs seconds apart measure nothing.
+#MCAST_MIN_WINDOW=30
+#MCAST_REASSOC_AFTER=5
+#MCAST_RELOAD_AFTER=10
+
 # Unload order. The holder must come first; loading walks the list in reverse.
 # brcmfmac_cyw holds brcmfmac on the current Pi kernels.
 #MODULES="brcmfmac_cyw brcmfmac"

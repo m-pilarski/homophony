@@ -24,6 +24,26 @@
 #      on a headless WiFi-only box would otherwise strand it for good
 #   3. reboot
 #
+# There is a second, much quieter fault on the same driver. The AP rekeys the
+# group key every ten minutes, and brcmfmac now and then fails to install the
+# new one:
+#
+#   nl80211: kernel reports: key addition failed
+#   wlan0: WPA: Failed to set GTK to the driver (alg=3 keylen=16 keyidx=2)
+#
+# The GTK encrypts group-addressed frames and nothing else, so the station goes
+# on sending and receiving unicast perfectly while going deaf to inbound
+# multicast and broadcast. Worse, after such a failure no group-rekey line of
+# any kind appears again, success or failure, so it stays deaf for hours without
+# another word in the log. All four checks above pass throughout -- they are all
+# unicast -- snapcast keeps playing and SSH keeps working, and the only symptom
+# is that the room disappears from UPnP and Spotify discovery, because no SSDP
+# M-SEARCH and no mDNS query ever reaches it. Hence a fifth check with its own
+# counter and its own, much cheaper remedy: re-associate, which installs a fresh
+# GTK, and only if that fails reload the driver. It never reboots for this -- a
+# room missing from discovery does not warrant one, and re-associating has
+# always been enough.
+#
 # Detection is deliberately conservative: the interface must look broken for
 # several consecutive ticks before anything happens, because every action here
 # costs the network a few seconds at best and a reboot at worst.
@@ -46,6 +66,21 @@ RELOAD_AFTER="${RELOAD_AFTER:-3}"
 UNPIN_AFTER="${UNPIN_AFTER:-6}"
 REBOOT_AFTER="${REBOOT_AFTER:-9}"
 
+# The multicast check is the one for a stale group key. Separate counter and
+# separate, cheaper ladder: re-associate first, reload the driver only if that
+# did not help. MCAST_MIN_PKTS is the number of inbound group-addressed IP
+# packets a tick has to see to count as healthy; one is plenty, since a quiet
+# home LAN still carries the router's own mDNS and IGMP queries plus whatever
+# the other homophony hosts announce (measured: 20-80 per 15s on both Pis).
+MCAST_CHECK="${MCAST_CHECK:-1}"
+MCAST_MIN_PKTS="${MCAST_MIN_PKTS:-1}"
+# Shortest window worth judging. The timer ticks once a minute, but nothing
+# stops a second run landing seconds after the first -- the installer does
+# exactly that -- and a one-second window is empty on a perfectly healthy link.
+MCAST_MIN_WINDOW="${MCAST_MIN_WINDOW:-30}"
+MCAST_REASSOC_AFTER="${MCAST_REASSOC_AFTER:-5}"
+MCAST_RELOAD_AFTER="${MCAST_RELOAD_AFTER:-10}"
+
 # Unload order; loading walks it in reverse. brcmfmac_cyw holds brcmfmac on
 # these kernels, so the holder has to come out first.
 MODULES="${MODULES:-brcmfmac_cyw brcmfmac}"
@@ -64,6 +99,11 @@ run() { if [ "${DRY_RUN}" = "1" ]; then log "DRY_RUN: would run: $*"; else "$@";
 mkdir -p "${RUN_DIR}" "${STATE_DIR}" 2>/dev/null || true
 
 FAIL_FILE="${RUN_DIR}/down-ticks"
+MCAST_FAIL_FILE="${RUN_DIR}/mcast-ticks"
+# Baseline for the packet counter, as "<epoch> <packets>", in RUN_DIR on
+# purpose: the kernel counters restart at zero on boot, and so does anything
+# kept under /run.
+MCAST_SEEN_FILE="${RUN_DIR}/mcast-counter"
 REBOOT_STAMP="${STATE_DIR}/last-reboot"
 REBOOT_LOG="${STATE_DIR}/reboot-history"
 
@@ -109,6 +149,117 @@ wifi_ok() {
   done
   reason="gateway ${gw} unreachable via ${IFACE}"
   return 1
+}
+
+# Inbound group-addressed IP packets, read straight out of the kernel's own
+# counters: free, and the window is the whole minute since the last tick. Not
+# the per-interface /sys/class/net/wlan0/statistics/multicast, which brcmfmac
+# does not maintain -- one Pi reported a flat 0 while plainly receiving. IpExt
+# counts the whole namespace rather than one interface, which is exact enough on
+# a WiFi-only endpoint whose only other interfaces are lo and a down docker0; it
+# also excludes our own looped-back multicast, which is what makes a zero
+# meaningful at all, and it sees every group rather than just SSDP's.
+inbound_group_pkts() {
+  awk '/^IpExt:/ {
+         if (!have) { for (i = 2; i <= NF; i++) col[$i] = i; have = 1; next }
+         n = 0; found = 0
+         if ("InMcastPkts" in col) { n += $(col["InMcastPkts"]); found = 1 }
+         if ("InBcastPkts" in col) { n += $(col["InBcastPkts"]); found = 1 }
+         if (found) print n
+         exit
+       }' /proc/net/netstat 2>/dev/null
+}
+
+save_baseline() { printf '%s %s\n' "$(date +%s)" "$(inbound_group_pkts)" >"${MCAST_SEEN_FILE}" 2>/dev/null || true; }
+
+# 0 = heard something, 1 = deaf, 2 = cannot tell (no baseline, counters
+# restarted, or too little time since the baseline). "Cannot tell" has to stay
+# distinct from "healthy": it must not clear a failure streak, or the ladder
+# below would reset itself every time an action wipes the baseline.
+multicast_ok() {
+  local now_pkts now_t prev prev_t prev_pkts delta
+  now_pkts="$(inbound_group_pkts)"
+  if [ -z "${now_pkts}" ]; then
+    mcast_note="kernel exports no IpExt InMcastPkts/InBcastPkts; multicast unchecked"
+    return 2
+  fi
+  now_t="$(date +%s)"
+  prev="$(cat "${MCAST_SEEN_FILE}" 2>/dev/null)"
+  prev_t="${prev%% *}"
+  prev_pkts="${prev##* }"
+  case "${prev_t}" in ''|*[!0-9]*) prev_t="" ;; esac
+  case "${prev_pkts}" in ''|*[!0-9]*) prev_pkts="" ;; esac
+
+  if [ -z "${prev_t}" ] || [ -z "${prev_pkts}" ] || [ "${now_pkts}" -lt "${prev_pkts}" ]; then
+    printf '%s %s\n' "${now_t}" "${now_pkts}" >"${MCAST_SEEN_FILE}" 2>/dev/null || true
+    return 2
+  fi
+  # Too soon to judge: keep the older baseline rather than resetting the window,
+  # so an extra run does not postpone the measurement indefinitely either.
+  [ $(( now_t - prev_t )) -ge "${MCAST_MIN_WINDOW}" ] || return 2
+
+  printf '%s %s\n' "${now_t}" "${now_pkts}" >"${MCAST_SEEN_FILE}" 2>/dev/null || true
+  delta=$(( now_pkts - prev_pkts ))
+  [ "${delta}" -ge "${MCAST_MIN_PKTS}" ] && return 0
+  reason="${delta} inbound multicast/broadcast packets in the last $(( now_t - prev_t ))s, want ${MCAST_MIN_PKTS}, while the link itself pings fine -- stale group key?"
+  return 1
+}
+
+# Forcing a new association is what installs a fresh GTK. Handed to systemd like
+# the pin script does it: run by hand over SSH the link drop would otherwise
+# kill nmcli halfway through. --collect so the transient unit does not linger.
+reassociate() {
+  local prof cmd
+  prof="$(nm_profile)"
+  case "${prof}" in '--') prof="" ;; esac
+  if [ -n "${prof}" ]; then
+    cmd="nmcli device disconnect ${IFACE}; sleep 3; nmcli connection up '${prof}'"
+  else
+    cmd="nmcli device disconnect ${IFACE}; sleep 3; nmcli device connect ${IFACE}"
+  fi
+  log "re-associating ${IFACE}${prof:+ ('${prof}')} for a fresh group key (the link drops for a few seconds)"
+  run systemd-run --unit=homophony-wifi-rejoin --collect --quiet /bin/sh -c "${cmd}" \
+    || run /bin/sh -c "${cmd}" >/dev/null 2>&1 \
+    || log "  could not re-associate ${IFACE}"
+}
+
+check_multicast() {
+  local ticks rc
+  [ "${MCAST_CHECK}" = "1" ] || return 0
+
+  mcast_note=""
+  multicast_ok; rc=$?
+  if [ "${rc}" -eq 2 ]; then
+    [ -n "${mcast_note}" ] && log "${mcast_note}"
+    return 0
+  fi
+  if [ "${rc}" -eq 0 ]; then
+    if [ "$(read_num "${MCAST_FAIL_FILE}")" != 0 ]; then
+      log "${IFACE} is hearing group traffic again; clearing multicast state"
+    fi
+    rm -f "${MCAST_FAIL_FILE}" 2>/dev/null
+    return 0
+  fi
+
+  ticks=$(( $(read_num "${MCAST_FAIL_FILE}") + 1 ))
+  printf '%s\n' "${ticks}" >"${MCAST_FAIL_FILE}" 2>/dev/null || true
+  log "${IFACE} deaf to group traffic (tick ${ticks}): ${reason}"
+
+  # Same once-per-threshold shape as the ladder below.
+  if [ "${ticks}" -eq "${MCAST_REASSOC_AFTER}" ]; then
+    reassociate
+  elif [ "${ticks}" -eq "${MCAST_RELOAD_AFTER}" ]; then
+    log "re-associating did not restore group traffic; reloading the driver"
+    reload_modules
+  elif [ "${ticks}" -gt "${MCAST_RELOAD_AFTER}" ]; then
+    log "  still deaf after a re-association and a driver reload; this one needs a human. UPnP and Spotify discovery are dead in this room, snapcast is not, so it will not look broken from the server."
+    return 0
+  else
+    return 0
+  fi
+
+  # The window after an action starts now, not before it.
+  save_baseline
 }
 
 reload_modules() {
@@ -158,8 +309,15 @@ if wifi_ok; then
     log "${IFACE} healthy again; clearing watchdog state"
   fi
   rm -f "${FAIL_FILE}" 2>/dev/null
+  # The link carries unicast, which is all the four checks above can see. The
+  # fifth one asks whether it still carries group traffic.
+  check_multicast
   exit 0
 fi
+
+# No link, no window worth measuring: a reload or a reboot would otherwise come
+# back to a stale baseline and a failure streak it never earned.
+rm -f "${MCAST_FAIL_FILE}" "${MCAST_SEEN_FILE}" 2>/dev/null
 
 ticks=$(( $(read_num "${FAIL_FILE}") + 1 ))
 printf '%s\n' "${ticks}" >"${FAIL_FILE}" 2>/dev/null || true

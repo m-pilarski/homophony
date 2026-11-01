@@ -162,21 +162,51 @@ network until someone reboots — observed at nearly three days on Schlafzimmer 
 observed traps landed in the same second as a roam between the router's radio
 (`34:E1:A9:65:8A:58`) and the repeater at `.2` (`00:7A:A4:D5:80:71`).
 
-`homophony-wifi-watchdog` is a systemd timer (once a minute) that checks four things, cheapest
-first — the interface exists in `/sys`, NetworkManager calls it `connected`, a default route exists,
-and the gateway answers a ping — and escalates **once per threshold**, never every tick:
+`homophony-wifi-watchdog` is a systemd timer (once a minute) that checks four things about the link
+itself, cheapest first — the interface exists in `/sys`, NetworkManager calls it `connected`, a
+default route exists, and the gateway answers a ping — and escalates **once per threshold**, never
+every tick:
 
 1. `RELOAD_AFTER` — reload the brcmfmac modules, which re-creates the interface.
 2. `UNPIN_AFTER` — clear any BSSID pin, in case the pinned AP is simply gone.
 3. `REBOOT_AFTER` — reboot, under the same two-tier guard as the DAC watchdog
    (`REBOOT_MIN_INTERVAL` plus the rolling `REBOOT_MAX_PER_WINDOW`).
 
-Two things to keep in mind when editing it:
+**A fifth check covers a second, much quieter fault, and has its own ladder.** The AP rekeys the
+group key every ten minutes, and brcmfmac now and then fails to install the new one
+(`nl80211: kernel reports: key addition failed` → `WPA: Failed to set GTK to the driver`). The GTK
+encrypts group-addressed frames and nothing else, so the station keeps sending and receiving unicast
+perfectly and goes deaf to inbound multicast and broadcast — and afterwards *no group-rekey line of
+any kind appears again*, success or failure, so it stays deaf for hours without another word in the
+log. All four checks above pass throughout, because all four are unicast; snapcast plays on and the
+snapserver still lists the client as `connected`; the only symptom is that the room vanishes from
+UPnP and Spotify discovery, since no SSDP `M-SEARCH` and no mDNS query ever reaches it. Observed on
+Schlafzimmer four times in nine days and on Wohnzimmer six times in one afternoon
+(2026-10-25/11-01). So `MCAST_REASSOC_AFTER` ticks with no inbound group traffic re-associate
+`wlan0`, which installs a fresh GTK, and only if that fails does `MCAST_RELOAD_AFTER` reload the
+driver. It never reboots for this: a room missing from discovery does not warrant one, and
+re-associating has always been enough.
+
+Three things to keep in mind when editing it:
 
 - **Unload order matters.** `brcmfmac_cyw` holds `brcmfmac` on current Pi kernels, so the holder
   comes out first and loading walks the list in reverse. `MODULES` encodes that order.
 - **`iw` and `wpa_cli` are not installed** on these hosts, and `modprobe` is not on a login shell's
   PATH. Detection goes through `nmcli` and `/sys/class/net`, and the script sets its own PATH.
+- **How inbound multicast is counted, and why not the obvious ways.** `IpExt InMcastPkts` plus
+  `InBcastPkts` from `/proc/net/netstat`, sampled once per tick: it costs nothing, uses the whole
+  minute between ticks as its window, and counts *all* group traffic rather than one group's. It
+  counts the netns rather than one interface, which is exact enough on a WiFi-only endpoint whose
+  only other interfaces are `lo` and a down `docker0`, and it excludes our own looped-back
+  multicast, which is what makes a zero mean anything. Do not reach for
+  `/sys/class/net/wlan0/statistics/multicast` — brcmfmac does not maintain it, and `.201` reported a
+  flat `0` while plainly receiving. A root `AF_PACKET` sniff counting group-addressed frames from
+  other MACs also works and is the right tool for a one-off diagnosis (20–80 frames per 15s when
+  healthy, with the AP's own MAC as a floor), but it is too much machinery for a once-a-minute timer.
+  A UDP socket joined to the SSDP group on `:1900` is *safe* despite sharing the netns with the
+  container's upmpdcli — measured on `.202`, a `SO_REUSEPORT` listener and upmpdcli each received all
+  10 of 10 `M-SEARCH`es, so the kernel fans multicast out to every socket in the group rather than
+  picking one — but it only hears that one group and leans on other devices' announcement cadence.
 
 `pin-wifi-bssid.sh` pins `wlan0` to one BSSID, which is *preventive* where the watchdog is
 *reactive*: the watchdog turns a multi-day blackout into a ~5 minute blip, the pin removes the
