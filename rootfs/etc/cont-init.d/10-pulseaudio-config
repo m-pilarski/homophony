@@ -201,6 +201,7 @@ ownqueue = 1
 cachedir = /var/lib/homophony/upmpdcli/cache
 pidfile = /run/upmpdcli.pid
 plgmicrohttpport = 49149
+upnpport = 49152
 ${UPNP_IFACE_CONFIG}
 ${UPNP_VOLUME_CONFIG}
 EOF
@@ -254,5 +255,6 @@ ownqueue = 1
 cachedir = /var/lib/homophony/upmpdcli-multiroom/cache
 pidfile = /run/upmpdcli-multiroom.pid
 plgmicrohttpport = 49150
+upnpport = 49153
 ${UPNP_IFACE_CONFIG}
 EOF
