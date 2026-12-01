@@ -1,0 +1,13 @@
+#!/command/with-contenv bash
+set -euo pipefail
+
+if [ "${ENABLE_CONTROL:-1}" != "1" ]; then
+  echo "control disabled"
+  exec sleep infinity
+fi
+
+# Stop buttons for Home Assistant: see homophony-control. -k keeps listening,
+# with one handler per connection.
+PORT="${CONTROL_PORT:-1790}"
+echo "control listening on :${PORT}"
+exec nc -lk -p "${PORT}" -e /usr/local/bin/homophony-control

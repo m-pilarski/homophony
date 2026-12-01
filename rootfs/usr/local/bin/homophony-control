@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# One HTTP request on the control port, served by the control service through
+# `nc -lk -e`, so stdin and stdout are the connection. It ends playback rather
+# than pausing it, for a Stop button in Home Assistant:
+#
+#   POST /stop             this room's endpoints: UPnP and Spotify
+#   POST /stop/multiroom   the house stream's sources (server mode only)
+#
+# UPnP: MPD stops and its queue is cleared, so the renderer reports no media
+# instead of a paused track that the next Play would resume.
+# Spotify: spotifyd is restarted. Spotify Connect has no way for a receiver to
+# end a session, and pausing leaves the phone holding the device; a restart
+# drops the connection, and the phone falls back to playing nothing.
+#
+# Snapcast is deliberately left alone: a room's snapclient only relays the house
+# stream, which /stop/multiroom ends at its source.
+set -uo pipefail
+
+respond() {
+  printf 'HTTP/1.0 %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s\n' \
+    "$1" $(( ${#2} + 1 )) "$2"
+}
+
+mpd_stop() {
+  [ "$(printf 'stop\nclear\nclose\n' | nc -w 2 127.0.0.1 "$1" 2>/dev/null | grep -c '^OK$')" = "2" ]
+}
+
+spotifyd_restart() {
+  s6-svc -r "/run/service/$1" 2>/dev/null
+}
+
+# stop <mpd port> <spotifyd service>; prints what it did, fails if any of it failed.
+stop() {
+  local done=() failed=()
+
+  if [ "${ENABLE_UPNP:-1}" = "1" ]; then
+    if mpd_stop "$1"; then done+=(upnp); else failed+=(upnp); fi
+  fi
+  if [ "${ENABLE_SPOTIFY:-1}" = "1" ]; then
+    if spotifyd_restart "$2"; then done+=(spotify); else failed+=(spotify); fi
+  fi
+
+  echo "stopped: ${done[*]:-nothing}${failed[*]:+; failed: ${failed[*]}}"
+  [ "${#failed[@]}" -eq 0 ]
+}
+
+IFS=' ' read -r -t 5 method path _ || exit 0
+# Drain the headers; the body, if any, is ignored.
+while IFS= read -r -t 5 line && [ -n "${line%$'\r'}" ]; do :; done
+
+case "${path}" in
+  /stop) target=room ;;
+  /stop/multiroom)
+    if [ "${ENABLE_SNAPSERVER:-0}" != "1" ]; then
+      respond "404 Not Found" "no house stream here: ENABLE_SNAPSERVER is off"
+      exit 0
+    fi
+    target=multiroom
+    ;;
+  *)
+    respond "404 Not Found" "POST /stop or /stop/multiroom"
+    exit 0
+    ;;
+esac
+
+if [ "${method}" != "POST" ]; then
+  respond "405 Method Not Allowed" "POST ${path}"
+  exit 0
+fi
+
+if [ "${target}" = "room" ]; then
+  result="$(stop 6600 spotifyd)" && status="200 OK" || status="500 Internal Server Error"
+else
+  result="$(stop 6601 spotifyd-multiroom)" && status="200 OK" || status="500 Internal Server Error"
+fi
+echo "control: ${target} ${result}" >&2
+respond "${status}" "${result}"

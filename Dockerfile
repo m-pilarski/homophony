@@ -20,6 +20,9 @@ ENV AUDIO_PRIORITY_RESUME_SPOTIFY=0
 # One volume per room: UPnP, Snapcast and Spotify volume changes all set the
 # audio_output sink instead of their own stream (see room-volume).
 ENV ENABLE_ROOM_VOLUME=1
+# HTTP stop endpoints for Home Assistant (see homophony-control).
+ENV ENABLE_CONTROL=1
+ENV CONTROL_PORT=1790
 ENV DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/session_bus_socket
 ENV DBUS_MULTIROOM_BUS_ADDRESS=unix:path=/run/dbus/session_bus_socket_multiroom
 # 12V amplifier trigger relay on a GPIO line. Off by default: it needs a relay
@@ -53,7 +56,7 @@ RUN printf '@edgecommunity https://dl-cdn.alpinelinux.org/alpine/edge/community\
 COPY rootfs/ /
 
 RUN set -eux; \
-    chmod +x /etc/cont-init.d/* /etc/services.d/*/run /usr/local/bin/homophony-healthcheck /usr/local/bin/homophony-volume; \
+    chmod +x /etc/cont-init.d/* /etc/services.d/*/run /usr/local/bin/homophony-healthcheck /usr/local/bin/homophony-volume /usr/local/bin/homophony-control; \
     spotifyd --help 2>&1 | grep -Eiq 'pulseaudio'; \
     snapclient --help 2>&1 | grep -Eiq 'pulse'; \
     snapserver --version >/dev/null; \

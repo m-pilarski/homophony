@@ -42,7 +42,7 @@ docker buildx build --platform linux/arm/v7,linux/arm64 -t local/homophony:lates
 `rootfs/` is copied verbatim to `/` in the image. The s6-overlay layout:
 
 - `rootfs/etc/cont-init.d/10-pulseaudio-config` — one-shot init that **generates all service config at container start** from env vars: `/etc/pulse/{client.conf,daemon.conf,default.pa}`, `/etc/mpd.conf`, `/etc/upmpdcli.conf`, `/etc/snapserver.conf`. To change any service's configuration, edit this script — there are no static config files.
-- `rootfs/etc/services.d/*/run` — one long-running s6 service per process (pulseaudio, snapclient, snapclient-name, snapserver, spotifyd, mpd, upmpdcli, pulse-sink-watch, dbus, audio-priority, room-volume, amp-trigger), plus server-mode clones of the source services (spotifyd-multiroom, mpd-multiroom on 6601, upmpdcli-multiroom, dbus-multiroom) that feed the house stream. Must be executable; the Dockerfile chmods them.
+- `rootfs/etc/services.d/*/run` — one long-running s6 service per process (pulseaudio, snapclient, snapclient-name, snapserver, spotifyd, mpd, upmpdcli, pulse-sink-watch, dbus, audio-priority, room-volume, control, amp-trigger), plus server-mode clones of the source services (spotifyd-multiroom, mpd-multiroom on 6601, upmpdcli-multiroom, dbus-multiroom) that feed the house stream. Must be executable; the Dockerfile chmods them.
 - `rootfs/usr/local/lib/homophony/names.sh` — sourced helpers that derive all advertised names (`${ROOM_NAME} Snapclient/Spotify/UPnP`, `${MULTIROOM_NAME} Spotify/UPnP`), the stable snapclient hostID from `ROOM_NAME`, and the snapclient's target host (`homophony_snapserver_host`: `127.0.0.1` when `ENABLE_SNAPSERVER=1`, else `$SNAPSERVER`).
 
 ### Audio flow
@@ -81,6 +81,16 @@ The hooks never touch PulseAudio. **upmpdcli drops to its own user, which cannot
 
 Setting a volume from UPnP or Spotify unmutes the room: neither can see the mute, so a volume change is their only way to undo it.
 
+### Stop endpoint
+
+`control` serves `homophony-control` on `CONTROL_PORT` (1790) through busybox `nc -lk -e`, one handler per connection, for Home Assistant's Stop buttons (`rest_command`). `POST /stop` ends the room's playback rather than pausing it; in server mode `POST /stop/multiroom` does the same for the house stream's sources (mpd-multiroom, spotifyd-multiroom):
+
+- **UPnP**: MPD `stop` + `clear`, so the renderer reports no media instead of a paused track that Play would resume.
+- **Spotify**: `s6-svc -r` on spotifyd. A Connect receiver has no way to end a session, and a pause leaves the phone holding the device; a restart drops the connection.
+- **Snapcast** is left alone: a room's snapclient only relays the house stream, which `/stop/multiroom` ends at its source.
+
+Unauthenticated, like the UPnP and Spotify endpoints it stops.
+
 ### Amplifier trigger (optional)
 
 `amp-trigger` drives a GPIO line that switches a 12V trigger relay, so an external amp only powers up while the room is playing. Off unless `ENABLE_AMP_TRIGGER=1`, since it needs hardware wired to the pin. Level `1` always means "amp on" — `AMP_TRIGGER_ACTIVE_LOW=1` inverts the pin for relay boards that close on a low input, so nothing else in the script depends on board polarity.
@@ -108,7 +118,7 @@ GPIO access is opt-in through compose: `AMP_TRIGGER_DEVICE=/dev/gpiochip0:/dev/g
 
 Checks are either **hard** (broken now, and a restart clears it — reported immediately) or **soft** (things with their own recovery loop — reported only after failing continuously for `HEALTHCHECK_TOLERANCE_SECONDS`, default 600). Soft state is one file per check under `/run/homophony/health`, so a restart starts every window fresh and the failure that caused a restart cannot instantly re-trip it. A healthy run with a soft check mid-window prints `healthy (watching: …)`.
 
-- hard: `pactl info`; a `nameserver` line in `/etc/resolv.conf`; s6 `up` for snapclient/spotifyd(-multiroom)/room-volume; the MPD greeting on 6600/6601; the DBus session-socket(s) when MPRIS is on; in server mode a real `Server.GetRPCVersion` JSON-RPC round trip on the control port.
+- hard: `pactl info`; a `nameserver` line in `/etc/resolv.conf`; s6 `up` for snapclient/spotifyd(-multiroom)/room-volume/control; the MPD greeting on 6600/6601; the DBus session-socket(s) when MPRIS is on; in server mode a real `Server.GetRPCVersion` JSON-RPC round trip on the control port.
 - soft: the `audio_output` sink existing (skipped when `ALSA_SINK=auto`, which has no fixed sink); snapclient holding an established connection to its stream port; resolving `HEALTHCHECK_DNS_NAME` (defaults to a Spotify endpoint when Spotify is on, `none` skips it).
 
 Two rules worth preserving when editing it. **Never probe a port by connecting to it** unless the connection is a real protocol exchange: a bare connect to snapserver's stream port registers as a client session and logs an error every interval, so LISTEN state is read out of `/proc/net/tcp` instead (snapserver's stream/http ports, upmpdcli's 49149/49150). And **keep the probe timeouts summing to less than the `HEALTHCHECK` timeout** — if Docker cuts the check short that counts as a failure and bypasses the tolerance windows entirely.
