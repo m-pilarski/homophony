@@ -1,0 +1,247 @@
+#!/command/with-contenv bash
+set -euo pipefail
+
+source /usr/local/lib/homophony/names.sh
+source /usr/local/lib/homophony/volume.sh
+
+if ! homophony_room_volume_enabled; then
+  echo "room-volume disabled"
+  exec sleep infinity
+fi
+
+PULSE_SOCKET="${PULSE_RUNTIME_PATH:-/tmp/pulse}/native"
+# How often to retry a push that did not get through, with nothing else to
+# trigger it: snapserver unreachable, or no Spotify session to push to yet.
+INTERVAL="${ROOM_VOLUME_INTERVAL:-5}"
+SNAPCLIENT_ID="$(homophony_snapclient_id)"
+SNAPSERVER_HOST="$(homophony_snapserver_host)"
+SNAPSERVER_CONTROL_PORT="${SNAPSERVER_CONTROL_PORT:-1705}"
+
+until [ -S "${PULSE_SOCKET}" ] && pactl info >/dev/null 2>&1; do
+  echo "Waiting for PulseAudio..."
+  sleep 1
+done
+
+snapserver_linked() {
+  [ "${ENABLE_SNAPCLIENT:-1}" = "1" ]
+}
+
+spotify_linked() {
+  [ "${ENABLE_SPOTIFY:-1}" = "1" ] && [ "${SPOTIFY_USE_MPRIS:-1}" = "1" ] \
+    && [ "${SPOTIFYD_DEVICE:-audio_output}" = "${ROOM_VOLUME_SINK}" ]
+}
+
+# What MPD's null mixer holds: the room volume, or 0 while muted, which is also
+# what upmpdcli reads back through homophony-volume.
+push_mpd() {
+  local want="$1" have
+
+  [ "$2" = "1" ] && want=0
+  have="$(printf 'status\nclose\n' | nc -w 2 127.0.0.1 6600 2>/dev/null \
+    | awk -F': ' '$1 == "volume" { print $2 }')" || true
+  [ -n "${have}" ] || return 0   # MPD not up yet; the next pass retries
+  [ "${have}" != "${want}" ] || return 0
+  printf 'setvol %s\nclose\n' "${want}" | nc -w 2 127.0.0.1 6600 >/dev/null 2>&1 || true
+}
+
+describe() {
+  printf '%s%%%s' "$1" "$([ "$2" = 1 ] && echo ', muted')"
+}
+
+# Pushing a value to snapserver or spotifyd makes it call our hook straight back
+# with that same value. What each of them holds is tracked here, so the echo is
+# recognised and dropped instead of being applied on top of a newer change.
+snap_known=""      # "<percent> <mute>" snapserver holds for this client
+snap_pending=0     # snapserver missed a change; what it sends back is stale
+spotify_known=""   # percent spotifyd holds
+spotify_dest=""    # spotifyd's bus name when we last pushed to it
+
+save_state() {
+  local tmp="${ROOM_VOLUME_STATE}.tmp"
+
+  printf '%s %s\n' "$1" "$2" >"${tmp}" && mv -f "${tmp}" "${ROOM_VOLUME_STATE}"
+}
+
+# apply <percent> <mute> — saved first, so a value set while the sink is missing
+# (a USB DAC between reconnects) is applied once it returns.
+apply() {
+  save_state "$1" "$2" || true
+  pactl set-sink-volume "${ROOM_VOLUME_SINK}" "$1%" 2>/dev/null || return 0
+  pactl set-sink-mute "${ROOM_VOLUME_SINK}" "$2" 2>/dev/null || true
+}
+
+push_snapserver() {
+  local pct="$1" mute="$2" request response muted=false
+
+  [ "${mute}" = "1" ] && muted=true
+  request="$(jq -cn --arg id "${SNAPCLIENT_ID}" --argjson pct "${pct}" --argjson muted "${muted}" \
+    '{id:1,jsonrpc:"2.0",method:"Client.SetVolume",params:{id:$id,volume:{percent:$pct,muted:$muted}}}')"
+
+  if response="$(printf '%s\n' "${request}" | nc -w 1 "${SNAPSERVER_HOST}" "${SNAPSERVER_CONTROL_PORT}" 2>/dev/null)" \
+    && jq -e '.result' >/dev/null 2>&1 <<<"${response}"; then
+    snap_known="${pct} ${mute}"
+    snap_pending=0
+    return 0
+  fi
+  snap_known=""
+  snap_pending=1
+  return 1
+}
+
+spotifyd_mpris_dest() {
+  dbus-send --session --type=method_call --print-reply \
+    --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus.ListNames 2>/dev/null \
+    | grep -o '"org\.mpris\.MediaPlayer2\.spotifyd[^"]*"' \
+    | tr -d '"' | head -n 1
+}
+
+# spotifyd is only on the bus while a Spotify client is connected, so this does
+# nothing until then, and a new session (new bus name) gets the volume pushed.
+push_spotify() {
+  local pct="$1" dest
+
+  dest="$(spotifyd_mpris_dest)" || true
+  [ -n "${dest}" ] || return 0
+  if [ "${dest}" = "${spotify_dest}" ] && [ -n "${spotify_known}" ] \
+    && room_volume_near "${pct}" "${spotify_known}"; then
+    return 0
+  fi
+
+  if dbus-send --session --type=method_call --print-reply --dest="${dest}" /org/mpris/MediaPlayer2 \
+    org.freedesktop.DBus.Properties.Set string:org.mpris.MediaPlayer2.Player string:Volume \
+    "variant:double:$(awk -v p="${pct}" 'BEGIN { printf "%.4f", p / 100 }')" >/dev/null 2>&1; then
+    spotify_known="${pct}"
+    spotify_dest="${dest}"
+    echo "Room volume ${pct}% pushed to Spotify"
+  fi
+}
+
+# handle_request <source> <percent> <mute>, as written by homophony-volume
+handle_request() {
+  local source="$1" pct="${2:-}" mute="${3:-0}" kpct kmute
+
+  room_volume_valid "${pct}" || return 0
+  [ "${mute}" = "1" ] || mute=0
+
+  case "${source}" in
+    snapcast)
+      # stale copy coming back on reconnect; the retry pushes the real value
+      [ "${snap_pending}" = "0" ] || return 0
+      if [ -n "${snap_known}" ]; then
+        read -r kpct kmute <<<"${snap_known}"
+        if room_volume_near "${pct}" "${kpct}" && [ "${mute}" = "${kmute}" ]; then
+          return 0
+        fi
+      fi
+      snap_known="${pct} ${mute}"
+      ;;
+    spotify)
+      if [ -n "${spotify_known}" ] && room_volume_near "${pct}" "${spotify_known}"; then
+        return 0
+      fi
+      spotify_known="${pct}"
+      ;;
+    upnp) ;;
+    *) return 0 ;;
+  esac
+
+  echo "Room volume $(describe "${pct}" "${mute}") from ${source}"
+  apply "${pct}" "${mute}"
+}
+
+last_index=""
+
+reconcile() {
+  local index pct mute saved_pct saved_mute
+
+  # no sink right now (DAC gone, pulse-sink-watch rebuilding): nothing to hold
+  read -r index pct mute < <(room_volume_read) || return 0
+
+  if [ "${index}" != "${last_index}" ]; then
+    # A sink that was just (re)created starts at PulseAudio's default, not ours.
+    if read -r saved_pct saved_mute < <(room_volume_saved); then
+      if [ "${saved_pct} ${saved_mute}" != "${pct} ${mute}" ]; then
+        echo "Restoring room volume $(describe "${saved_pct}" "${saved_mute}") on sink #${index}"
+        apply "${saved_pct}" "${saved_mute}"
+      fi
+      pct="${saved_pct}" mute="${saved_mute}"
+    else
+      echo "Room volume starts at $(describe "${pct}" "${mute}") (nothing saved yet)"
+      save_state "${pct}" "${mute}"
+    fi
+    last_index="${index}"
+  elif [ "$(room_volume_saved)" != "${pct} ${mute}" ]; then
+    # changed on the sink directly, e.g. with pactl
+    save_state "${pct}" "${mute}"
+  fi
+
+  if snapserver_linked && [ "${snap_known}" != "${pct} ${mute}" ]; then
+    if push_snapserver "${pct}" "${mute}"; then
+      echo "Room volume $(describe "${pct}" "${mute}") pushed to snapserver"
+    fi
+  fi
+
+  if homophony_room_volume_upnp_linked; then
+    push_mpd "${pct}" "${mute}"
+  fi
+
+  if spotify_linked; then
+    push_spotify "${pct}"
+  fi
+}
+
+# handle_line <line> — true when it calls for a reconcile
+handle_line() {
+  case "$1" in
+    *" on sink #"*) return 0 ;;
+    Event\ *) return 1 ;;
+    snapcast\ * | upnp\ * | spotify\ *)
+      # shellcheck disable=SC2086
+      handle_request $1
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Requests from the hooks and PulseAudio's event stream arrive on one FIFO, so a
+# single blocking read waits for both. Opened read-write it never sees EOF and
+# never blocks a writer for want of a reader.
+mkdir -p "${ROOM_VOLUME_RUN}"
+chmod 0755 "${ROOM_VOLUME_RUN}"
+rm -f "${ROOM_VOLUME_FIFO}"
+mkfifo -m 0622 "${ROOM_VOLUME_FIFO}"
+exec 4<>"${ROOM_VOLUME_FIFO}"
+
+pactl subscribe >&4 &
+subscriber=$!
+trap 'kill "${subscriber}" 2>/dev/null || true' EXIT
+trap 'exit 0' TERM INT
+
+echo "room-volume active on ${ROOM_VOLUME_SINK} (snapserver $(snapserver_linked && echo linked || echo off), upnp $(homophony_room_volume_upnp_linked && echo linked || echo off), spotify $(spotify_linked && echo linked || echo off))"
+
+# Sink events and requests drive it; the timeout retries pushes that found no
+# one to talk to. Only sink events count among PulseAudio's: every pactl call,
+# our own included, raises client events, and waking on those would keep this
+# loop spinning on itself.
+while true; do
+  reconcile
+
+  deadline=$(( SECONDS + INTERVAL ))
+  while (( SECONDS < deadline )); do
+    read -r -t "$(( deadline - SECONDS ))" line <&4 || break
+    if handle_line "${line}"; then
+      break
+    fi
+  done
+  # take the rest of a burst (a slider being dragged) before reconciling
+  while read -r -t 0.2 line <&4; do
+    handle_line "${line}" || true
+  done
+
+  if ! kill -0 "${subscriber}" 2>/dev/null; then
+    echo "Lost the PulseAudio event stream"
+    exit 1
+  fi
+done

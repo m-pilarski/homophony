@@ -2,6 +2,7 @@
 set -euo pipefail
 
 source /usr/local/lib/homophony/names.sh
+source /usr/local/lib/homophony/volume.sh
 
 PULSE_DIR="${PULSE_RUNTIME_PATH:-/tmp/pulse}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-audio}"
@@ -117,6 +118,27 @@ if [ -n "${UPNP_DEVICE:-}" ]; then
   MPD_SINK_CONFIG="  sink \"${UPNP_DEVICE}\""
 fi
 
+# With room volume on, UPnP volume is the room's volume (see volume.sh):
+# upmpdcli hands it to homophony-volume, and MPD's own stream stays at full
+# scale. Only for a renderer that plays into the room, not into the house stream.
+#
+# MPD gets the null mixer, which stores a volume without touching the audio.
+# upmpdcli only re-reads an external volume when MPD raises an event (or every
+# second while playing), so room-volume mirrors the room volume into it with
+# setvol; the mixer event that follows is what makes upmpdcli, and every control
+# point subscribed to it, see a change made from Snapcast or Spotify.
+MPD_MIXER_TYPE="software"
+UPNP_VOLUME_CONFIG=""
+if homophony_room_volume_upnp_linked; then
+  MPD_MIXER_TYPE="null"
+  UPNP_VOLUME_CONFIG="$(cat <<EOF
+externalvolumecontrol = 1
+getexternalvolume = /usr/local/bin/homophony-volume
+onvolumechange = /usr/local/bin/homophony-volume
+EOF
+)"
+fi
+
 cat > /etc/mpd.conf <<EOF
 music_directory "/var/lib/homophony/mpd/music"
 playlist_directory "/var/lib/homophony/mpd/playlists"
@@ -133,7 +155,7 @@ audio_output {
   name "PulseAudio"
   server "${PULSE_SERVER:-unix:${PULSE_DIR}/native}"
 ${MPD_SINK_CONFIG}
-  mixer_type "software"
+  mixer_type "${MPD_MIXER_TYPE}"
 }
 EOF
 
@@ -180,6 +202,7 @@ cachedir = /var/lib/homophony/upmpdcli/cache
 pidfile = /run/upmpdcli.pid
 plgmicrohttpport = 49149
 ${UPNP_IFACE_CONFIG}
+${UPNP_VOLUME_CONFIG}
 EOF
 
 cat > /etc/snapserver.conf <<EOF

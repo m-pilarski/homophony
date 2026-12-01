@@ -42,7 +42,7 @@ docker buildx build --platform linux/arm/v7,linux/arm64 -t local/homophony:lates
 `rootfs/` is copied verbatim to `/` in the image. The s6-overlay layout:
 
 - `rootfs/etc/cont-init.d/10-pulseaudio-config` — one-shot init that **generates all service config at container start** from env vars: `/etc/pulse/{client.conf,daemon.conf,default.pa}`, `/etc/mpd.conf`, `/etc/upmpdcli.conf`, `/etc/snapserver.conf`. To change any service's configuration, edit this script — there are no static config files.
-- `rootfs/etc/services.d/*/run` — one long-running s6 service per process (pulseaudio, snapclient, snapclient-name, snapserver, spotifyd, mpd, upmpdcli, pulse-sink-watch, dbus, audio-priority, amp-trigger), plus server-mode clones of the source services (spotifyd-multiroom, mpd-multiroom on 6601, upmpdcli-multiroom, dbus-multiroom) that feed the house stream. Must be executable; the Dockerfile chmods them.
+- `rootfs/etc/services.d/*/run` — one long-running s6 service per process (pulseaudio, snapclient, snapclient-name, snapserver, spotifyd, mpd, upmpdcli, pulse-sink-watch, dbus, audio-priority, room-volume, amp-trigger), plus server-mode clones of the source services (spotifyd-multiroom, mpd-multiroom on 6601, upmpdcli-multiroom, dbus-multiroom) that feed the house stream. Must be executable; the Dockerfile chmods them.
 - `rootfs/usr/local/lib/homophony/names.sh` — sourced helpers that derive all advertised names (`${ROOM_NAME} Snapclient/Spotify/UPnP`, `${MULTIROOM_NAME} Spotify/UPnP`), the stable snapclient hostID from `ROOM_NAME`, and the snapclient's target host (`homophony_snapserver_host`: `127.0.0.1` when `ENABLE_SNAPSERVER=1`, else `$SNAPSERVER`).
 
 ### Audio flow
@@ -62,6 +62,24 @@ The UPnP path is indirect: upmpdcli controls a local MPD (127.0.0.1:6600) whose 
 Server mode (`ENABLE_SNAPSERVER=1`, one device per house): snapserver runs in the same container, fed by a `module-pipe-sink` named `snapcast` → FIFO `/run/snapserver/snapfifo` → snapserver `pipe://` source (s16le/48000/2ch on both ends — keep them matched). The local snapclient and snapclient-name then connect to `127.0.0.1`, ignoring `SNAPSERVER`; server state persists in `/var/lib/homophony/snapserver`. The device stays a full room (local endpoints unchanged) and additionally advertises `${MULTIROOM_NAME} Spotify/UPnP` via the `*-multiroom` service clones, which are hard-routed into the `snapcast` sink and tag their pulse streams with `homophony.domain=multiroom`. `pulse-sink-watch` deliberately never moves streams off the `snapcast` sink back to `audio_output`, and `audio-priority` arbitrates by domain (see above) so multiroom playback never mutes the local snapclient that plays it.
 
 `audio-priority` enforces the source hierarchy UPnP > Spotify > Snapcast (`ENABLE_AUDIO_PRIORITY`, grace period `AUDIO_PRIORITY_GRACE_SECONDS`): it polls MPD's state for UPnP activity, detects Spotify by the `application.process.binary` property on sink-inputs (`pactl --format=json`), pauses spotifyd via MPRIS over a private session DBus (the `dbus` service; spotifyd runs with `--use-mpris`), and mutes — never pauses — the local snapclient sink-input so other Snapcast rooms keep playing. It arbitrates two independent domains: the room endpoints (mpd on 6600, untagged spotifyd streams; domain from `UPNP_DEVICE`/`SPOTIFYD_DEVICE` env, local by default) and, in server mode, the multiroom endpoints (mpd-multiroom on 6601, spotifyd streams tagged `homophony.domain=multiroom` via `PULSE_PROP`, MPRIS on the second bus `DBUS_MULTIROOM_BUS_ADDRESS`). UPnP pauses Spotify within a domain, and only local-domain sources mute the local snapclient.
+
+### Room volume
+
+One volume and mute per room (`ENABLE_ROOM_VOLUME`, default on; ignored for `ALSA_SINK=auto`), held on the `audio_output` sink. Each source's volume control is redirected to it instead of scaling its own stream, so turning the room down from UPnP also turns down the Spotify stream that plays next:
+
+- **UPnP**: upmpdcli `externalvolumecontrol` with `onvolumechange`/`getexternalvolume` → `homophony-volume`. UPnP mute arrives as volume 0, then the premute volume — upmpdcli's own logic.
+- **Snapcast**: snapclient `--mixer script:/usr/local/bin/homophony-volume` (called with `--volume <0.0-1.0> --mute <bool>`), so this client's volume in the Snapcast app and in HA's Snapcast entity *is* the room volume.
+- **Spotify**: spotifyd `--volume-controller none` plus `--onevent` hook on `PLAYER_EVENT=volumeset` (`VOLUME` is 0–65535). **Not yet verified against a live session.**
+
+Only the room endpoints are linked. The multiroom clones (and a room endpoint routed with `UPNP_DEVICE`/`SPOTIFYD_DEVICE=snapcast`) keep their own volume, which works as a house-wide source level.
+
+The hooks never touch PulseAudio. **upmpdcli drops to its own user, which cannot enter PulseAudio's `0700` runtime dir**, so `homophony-volume` only writes a one-line request into the FIFO `/run/homophony/volume/requests`. The `room-volume` service is the single writer: it reads that FIFO with `pactl subscribe` writing into the same FIFO, so one blocking read waits for both. It applies requests, saves the volume to `/var/lib/homophony/room-volume` (world-readable — that file is what upmpdcli's unprivileged `getexternalvolume` reads), restores it onto a sink that `pulse-sink-watch` rebuilt (a new sink starts at PulseAudio's default), and pushes it back out:
+
+- to **snapserver** with `Client.SetVolume`. snapserver relays that to snapclient, whose hook calls straight back with the same value, so `room-volume` tracks what snapserver holds and drops the echo; it would otherwise overwrite a newer change mid-drag. While a push is failing, whatever snapclient reports is snapserver's stale copy coming back on reconnect and is ignored until the retry lands.
+- to **MPD**, whose mixer is `null` (stores a volume, touches no audio). upmpdcli re-reads an external volume only on an MPD idle event, or every second while playing; without the `setvol` mirror, UPnP control points kept showing a stale volume indefinitely while idle. Muted mirrors as 0.
+- to **spotifyd** via MPRIS `Volume`, once per session — spotifyd is only on the bus while a client is connected.
+
+Setting a volume from UPnP or Spotify unmutes the room: neither can see the mute, so a volume change is their only way to undo it.
 
 ### Amplifier trigger (optional)
 
@@ -90,7 +108,7 @@ GPIO access is opt-in through compose: `AMP_TRIGGER_DEVICE=/dev/gpiochip0:/dev/g
 
 Checks are either **hard** (broken now, and a restart clears it — reported immediately) or **soft** (things with their own recovery loop — reported only after failing continuously for `HEALTHCHECK_TOLERANCE_SECONDS`, default 600). Soft state is one file per check under `/run/homophony/health`, so a restart starts every window fresh and the failure that caused a restart cannot instantly re-trip it. A healthy run with a soft check mid-window prints `healthy (watching: …)`.
 
-- hard: `pactl info`; a `nameserver` line in `/etc/resolv.conf`; s6 `up` for snapclient/spotifyd(-multiroom); the MPD greeting on 6600/6601; the DBus session-socket(s) when MPRIS is on; in server mode a real `Server.GetRPCVersion` JSON-RPC round trip on the control port.
+- hard: `pactl info`; a `nameserver` line in `/etc/resolv.conf`; s6 `up` for snapclient/spotifyd(-multiroom)/room-volume; the MPD greeting on 6600/6601; the DBus session-socket(s) when MPRIS is on; in server mode a real `Server.GetRPCVersion` JSON-RPC round trip on the control port.
 - soft: the `audio_output` sink existing (skipped when `ALSA_SINK=auto`, which has no fixed sink); snapclient holding an established connection to its stream port; resolving `HEALTHCHECK_DNS_NAME` (defaults to a Spotify endpoint when Spotify is on, `none` skips it).
 
 Two rules worth preserving when editing it. **Never probe a port by connecting to it** unless the connection is a real protocol exchange: a bare connect to snapserver's stream port registers as a client session and logs an error every interval, so LISTEN state is read out of `/proc/net/tcp` instead (snapserver's stream/http ports, upmpdcli's 49149/49150). And **keep the probe timeouts summing to less than the `HEALTHCHECK` timeout** — if Docker cuts the check short that counts as a failure and bypasses the tolerance windows entirely.

@@ -260,6 +260,12 @@ if on "${ENABLE_SPOTIFY:-1}"; then
   fi
 fi
 
+# Room volume — without it a rebuilt sink comes back at full volume and volume
+# changes stop reaching the other apps.
+if on "${ENABLE_ROOM_VOLUME:-1}" && [ "${ALSA_SINK:-default}" != "auto" ]; then
+  svc_up room-volume || problems+=("room-volume down")
+fi
+
 # Amplifier trigger relay — the service, plus its GPIO line still being held.
 # The hold is soft because switching level drops it for a fraction of a second.
 if on "${ENABLE_AMP_TRIGGER:-0}"; then

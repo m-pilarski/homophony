@@ -2,6 +2,7 @@
 set -euo pipefail
 
 source /usr/local/lib/homophony/names.sh
+source /usr/local/lib/homophony/volume.sh
 
 if [ "${ENABLE_SPOTIFY:-1}" != "1" ]; then
   echo "spotifyd disabled"
@@ -40,6 +41,14 @@ if [ -n "${SPOTIFYD_EXTRA_ARGS:-}" ]; then
   extra_args=( ${SPOTIFYD_EXTRA_ARGS} )
 fi
 
+# With room volume on, the Spotify volume is the room's volume: spotifyd leaves
+# its stream at full scale and reports volume changes to homophony-volume. Only
+# while it plays into the room, not when routed into the house stream.
+volume_args=( --volume-controller soft-volume )
+if homophony_room_volume_enabled && [ "${SPOTIFYD_DEVICE:-audio_output}" = "${ROOM_VOLUME_SINK}" ]; then
+  volume_args=( --volume-controller none --onevent "/usr/local/bin/homophony-volume spotifyd" )
+fi
+
 exec spotifyd \
   --no-daemon \
   --backend pulseaudio \
@@ -49,7 +58,7 @@ exec spotifyd \
   --cache-path /var/lib/homophony/spotifyd/cache \
   --bitrate "${SPOTIFY_BITRATE:-320}" \
   --audio-format "${SPOTIFY_AUDIO_FORMAT:-s16}" \
-  --volume-controller soft-volume \
+  "${volume_args[@]}" \
   --volume-normalisation=true \
   --initial-volume "${SPOTIFY_INITIAL_VOLUME:-70}" \
   "${mpris_args[@]}" \

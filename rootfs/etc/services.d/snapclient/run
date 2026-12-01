@@ -2,6 +2,7 @@
 set -euo pipefail
 
 source /usr/local/lib/homophony/names.sh
+source /usr/local/lib/homophony/volume.sh
 
 if [ "${ENABLE_SNAPCLIENT:-1}" != "1" ]; then
   echo "snapclient disabled"
@@ -22,8 +23,16 @@ fi
 
 SNAPCLIENT_ID="$(homophony_snapclient_id)"
 
+# With room volume on, this client's Snapcast volume is the room's volume: the
+# script mixer hands it to homophony-volume and leaves our stream at full scale.
+mixer_args=()
+if homophony_room_volume_enabled; then
+  mixer_args=( --mixer script:/usr/local/bin/homophony-volume )
+fi
+
 exec snapclient \
   --host "$(homophony_snapserver_host)" \
   --hostID "${SNAPCLIENT_ID}" \
   --player "pulse:server=${PULSE_SERVER:-unix:/tmp/pulse/native}" \
+  "${mixer_args[@]}" \
   "${extra_args[@]}"

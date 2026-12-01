@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# The room volume hook. Each source hands its volume changes here instead of
+# applying them to its own stream; this only forwards them to the room-volume
+# service (see /usr/local/lib/homophony/volume.sh):
+#
+#   homophony-volume                     print the room volume, 0-100 (0 while
+#                                        muted) — upmpdcli's getexternalvolume
+#   homophony-volume <0-100>             set it — upmpdcli's onvolumechange,
+#                                        which appends the value
+#   homophony-volume --volume <0.0-1.0> --mute <true|false>
+#                                        snapclient's script mixer
+#   homophony-volume spotifyd            spotifyd's event hook; only acts on
+#                                        PLAYER_EVENT=volumeset
+set -uo pipefail
+
+source /usr/local/lib/homophony/volume.sh
+
+get() {
+  local pct mute
+
+  read -r pct mute < <(room_volume_saved) || { pct=100 mute=0; }
+  if [ "${mute}" = "1" ]; then
+    echo 0
+  else
+    echo "${pct}"
+  fi
+}
+
+# request <source> <percent> <mute>
+request() {
+  # Without a reader the open would block, and a missing FIFO would turn into
+  # a regular file; either way room-volume is not running to take it.
+  [ -p "${ROOM_VOLUME_FIFO}" ] || { echo "room volume: room-volume not running, dropping $*" >&2; return 0; }
+  timeout 2 bash -c 'printf "%s\n" "$2" >"$1"' _ "${ROOM_VOLUME_FIFO}" "$*" 2>/dev/null \
+    || echo "room volume: room-volume not reading, dropping $*" >&2
+}
+
+from_snapclient() {
+  local volume="" mute="" pct
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --volume) volume="${2:-}"; shift 2 || break ;;
+      --mute) mute="${2:-}"; shift 2 || break ;;
+      *) shift ;;
+    esac
+  done
+
+  # snapserver sends a fraction
+  pct="$(awk -v v="${volume}" 'BEGIN { if (v ~ /^[0-9.]+$/) printf "%d", v * 100 + 0.5 }')"
+  room_volume_valid "${pct}" || { echo "room volume: ignoring snapclient volume '${volume}'" >&2; return 0; }
+  case "${mute}" in
+    true|1) mute=1 ;;
+    *) mute=0 ;;
+  esac
+  request snapcast "${pct}" "${mute}"
+}
+
+from_spotifyd() {
+  [ "${PLAYER_EVENT:-}" = "volumeset" ] || return 0
+
+  local raw="${VOLUME:-}"
+  [[ "${raw}" =~ ^[0-9]+$ ]] || return 0
+  # librespot's volume is 0-65535
+  request spotify "$(awk -v v="${raw}" 'BEGIN { printf "%d", v * 100 / 65535 + 0.5 }')" 0
+}
+
+from_upnp() {
+  room_volume_valid "$1" || { echo "room volume: ignoring UPnP volume '$1'" >&2; return 0; }
+  request upnp "$1" 0
+}
+
+homophony_room_volume_enabled || exit 0
+
+case "${1:-}" in
+  "" | get) get ;;
+  --volume | --mute) from_snapclient "$@" ;;
+  spotifyd) from_spotifyd ;;
+  set) from_upnp "${2:-}" ;;
+  *) from_upnp "$1" ;;
+esac
+exit 0
