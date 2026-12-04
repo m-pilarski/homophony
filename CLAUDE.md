@@ -85,7 +85,7 @@ Setting a volume from UPnP or Spotify unmutes the room: neither can see the mute
 
 `control` serves `homophony-control` on `CONTROL_PORT` (1790) through busybox `nc -lk -e`, one handler per connection, for Home Assistant's Stop buttons (`rest_command`). `POST /stop` ends the room's playback rather than pausing it; in server mode `POST /stop/multiroom` does the same for the house stream's sources (mpd-multiroom, spotifyd-multiroom):
 
-- **UPnP**: MPD `stop` + `clear`, so the renderer reports no media instead of a paused track that Play would resume.
+- **UPnP**: upmpdcli down, MPD `stop` + `clear`, upmpdcli up. **Stopping MPD under a running upmpdcli does not work**: the phone's control point keeps its own queue, takes a STOPPED it didn't ask for as the end of the track and sends the next one within a second — each press skipped a track on Wohnzimmer. With the renderer gone for `CONTROL_UPNP_HOLD_SECONDS` (5) the control point (Symfonium here) loses it, and the cleared queue means it comes back with no media.
 - **Spotify**: `s6-svc -r` on spotifyd. A Connect receiver has no way to end a session, and a pause leaves the phone holding the device; a restart drops the connection.
 - **Snapcast** is left alone: a room's snapclient only relays the house stream, which `/stop/multiroom` ends at its source.
 

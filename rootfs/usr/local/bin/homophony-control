@@ -6,8 +6,14 @@
 #   POST /stop             this room's endpoints: UPnP and Spotify
 #   POST /stop/multiroom   the house stream's sources (server mode only)
 #
-# UPnP: MPD stops and its queue is cleared, so the renderer reports no media
-# instead of a paused track that the next Play would resume.
+# UPnP: upmpdcli is taken down first, then MPD stops and its queue is cleared,
+# then upmpdcli comes back. Stopping MPD under a running upmpdcli is not enough:
+# the phone's control point keeps its own queue, reads a STOPPED it did not ask
+# for as the end of the track, and sends the next one within a second (seen on
+# Wohnzimmer, one skip per press). With the renderer gone the control point
+# loses it instead (Symfonium, the app in use here), and anything it sends
+# meanwhile fails. The queue is cleared
+# so the renderer comes back with no media rather than a track Play would resume.
 # Spotify: spotifyd is restarted. Spotify Connect has no way for a receiver to
 # end a session, and pausing leaves the phone holding the device; a restart
 # drops the connection, and the phone falls back to playing nothing.
@@ -25,19 +31,32 @@ mpd_stop() {
   [ "$(printf 'stop\nclear\nclose\n' | nc -w 2 127.0.0.1 "$1" 2>/dev/null | grep -c '^OK$')" = "2" ]
 }
 
+# upnp_stop <mpd port> <upmpdcli service>
+upnp_stop() {
+  local ok=0
+
+  s6-svc -wd -T 5000 -d "/run/service/$2" 2>/dev/null || ok=1
+  mpd_stop "$1" || ok=1
+  # Long enough for the control point to give up on the renderer rather than
+  # find it again and send the next track.
+  sleep "${CONTROL_UPNP_HOLD_SECONDS:-5}"
+  s6-svc -u "/run/service/$2" 2>/dev/null || ok=1
+  return "${ok}"
+}
+
 spotifyd_restart() {
   s6-svc -r "/run/service/$1" 2>/dev/null
 }
 
-# stop <mpd port> <spotifyd service>; prints what it did, fails if any of it failed.
+# stop <mpd port> <upmpdcli service> <spotifyd service>; prints what it did, fails if any of it failed.
 stop() {
   local done=() failed=()
 
   if [ "${ENABLE_UPNP:-1}" = "1" ]; then
-    if mpd_stop "$1"; then done+=(upnp); else failed+=(upnp); fi
+    if upnp_stop "$1" "$2"; then done+=(upnp); else failed+=(upnp); fi
   fi
   if [ "${ENABLE_SPOTIFY:-1}" = "1" ]; then
-    if spotifyd_restart "$2"; then done+=(spotify); else failed+=(spotify); fi
+    if spotifyd_restart "$3"; then done+=(spotify); else failed+=(spotify); fi
   fi
 
   echo "stopped: ${done[*]:-nothing}${failed[*]:+; failed: ${failed[*]}}"
@@ -69,9 +88,9 @@ if [ "${method}" != "POST" ]; then
 fi
 
 if [ "${target}" = "room" ]; then
-  result="$(stop 6600 spotifyd)" && status="200 OK" || status="500 Internal Server Error"
+  result="$(stop 6600 upmpdcli spotifyd)" && status="200 OK" || status="500 Internal Server Error"
 else
-  result="$(stop 6601 spotifyd-multiroom)" && status="200 OK" || status="500 Internal Server Error"
+  result="$(stop 6601 upmpdcli-multiroom spotifyd-multiroom)" && status="200 OK" || status="500 Internal Server Error"
 fi
 echo "control: ${target} ${result}" >&2
 respond "${status}" "${result}"
