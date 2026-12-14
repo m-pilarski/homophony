@@ -15,6 +15,7 @@ IDLE="${AMP_TRIGGER_IDLE_SECONDS:-60}"
 CONFIRM="${AMP_TRIGGER_CONFIRM_SECONDS:-8}"
 INTERVAL="${AMP_TRIGGER_INTERVAL:-2}"
 CONSUMER=homophony-amp-trigger
+MPD_PORT=6600
 
 # Accept a chip name, number or path.
 CHIP="${AMP_TRIGGER_CHIP:-gpiochip0}"
@@ -92,9 +93,43 @@ done
 # into: with DOWNMIX_TO_MONO=1 that is the mono remap named audio_output, while
 # the underlying audio_output_hardware sink stays RUNNING permanently and would
 # pin the amp on forever.
+#
+# A RUNNING sink is not enough on its own, though: MPD keeps its PulseAudio
+# stream open and uncorked after playback stops, so the sink stays RUNNING with
+# silence in it and the idle window never starts. On Wohnzimmer that held the amp
+# on for seven hours, across a Stop press that did set MPD to "stop"
+# (2026-12-14). So while MPD is playing the sink is taken at face value, and
+# otherwise the sink has to be held up by some other uncorked, unmuted stream --
+# snapclient or spotifyd. An unreachable MPD counts as playing, so a renderer
+# that is merely restarting never cuts the amp mid-track.
+mpd_idle() {
+  local state
+  state="$(printf 'status\nclose\n' | timeout 2 nc 127.0.0.1 "${MPD_PORT}" 2>/dev/null \
+    | awk -F': ' '/^state: / { print $2; exit }')"
+  [ -n "${state}" ] && [ "${state}" != "play" ]
+}
+
+# Muted counts as silent: audio-priority mutes the local snapclient while a
+# higher-priority source plays, and a muted stream must not hold the amp on by
+# itself.
+other_stream_on() {
+  pactl --format=json list sink-inputs 2>/dev/null \
+    | jq -e --argjson sink "$1" 'any(.[];
+        .sink == $sink and .corked == false and .mute == false
+        and (.properties["application.process.binary"] // "") != "mpd")' >/dev/null 2>&1
+}
+
 playing() {
-  pactl --format=json list sinks 2>/dev/null \
-    | jq -e --arg sink "${SINK}" 'any(.[]; .name == $sink and .state == "RUNNING")' >/dev/null 2>&1
+  local status state index
+  status="$(pactl --format=json list sinks 2>/dev/null \
+    | jq -r --arg sink "${SINK}" 'first(.[] | select(.name == $sink) | "\(.state) \(.index)")' 2>/dev/null)"
+  state="${status%% *}"
+  index="${status##* }"
+
+  [ "${state}" = "RUNNING" ] || return 1
+  mpd_idle || return 0
+  case "${index}" in ''|*[!0-9]*) return 0 ;; esac
+  other_stream_on "${index}"
 }
 
 echo "amp-trigger active: ${CHIP} line ${LINE} follows sink ${SINK}, playback confirmed after ${CONFIRM}s, amp off after ${IDLE}s idle"
