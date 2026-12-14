@@ -55,6 +55,28 @@ All sources play into one shared PulseAudio daemon via a sink named `audio_outpu
 
 With `DOWNMIX_TO_MONO=1` and an explicit device, the hardware sink is named `audio_output_hardware` and a mono `module-remap-sink` takes the `audio_output` name, so clients don't need to know about the downmix. Ignored for `auto`.
 
+**A DAC that cannot be reopened at the other sample rate makes a stereo room silent.** PulseAudio is
+configured with a fixed `default-sample-rate` of 48000 and may switch an idle sink to
+`PULSE_ALTERNATE_SAMPLE_RATE` (44100 by default) so 44.1kHz content reaches the DAC unresampled. On
+Schlafzimmer's SMSL USB DAC that switch fails — `alsa-sink.c: Resume failed, couldn't restore
+original fragment settings. (Old: 768000/384000, New 705600/352800)`, the two figures being one 48kHz
+buffer and its 44.1kHz replacement — and the sink is left `SUSPENDED`. **MPD will not play into a
+suspended sink**: it opens the stream, logs `Failed to play on "PulseAudio" (pulse): suspended`, and
+returns `error: Failed to open audio output` to the control point, so the room accepts a track and
+then sits in `pause`. Nothing else shows it — the container is `healthy`, the sink exists, is
+unmuted, and `paplay` at 48000 drives it perfectly, which is what makes this look like a dead room
+rather than a rate problem. **`DOWNMIX_TO_MONO=1` hides it entirely**, because clients then connect to
+the mono remap sink and the master stays pinned at 48kHz, so the fault only appears when a room is
+switched to stereo (Schlafzimmer, 2026-12-14). **The fix is `tsched=0`** on the ALSA sink, the
+fixed-fragment path `module-udev-detect` has always used: the device then reopens cleanly, and on the
+SMSL that gave MPD the sink, the stream and the DAC all at 44100 with nothing resampled. It logs two
+`ALSA woke us up ... nothing to write` lines at first open, which do not recur — ten seconds of
+sustained playback added none, and the ALSA stream showed no xruns. `pulse-sink-watch` rebuilds the
+sink on a DAC reconnect and so carries the same `tsched`, or the fault would quietly return. Two
+escape hatches, both to be left alone by default: `PULSE_TSCHED=1` restores timer scheduling for a
+device that prefers it, and `PULSE_ALTERNATE_SAMPLE_RATE=48000` stops the sink being reconfigured at
+all, at the cost of resampling every 44.1kHz stream through `speex-float-1`.
+
 The UPnP path is indirect: upmpdcli controls a local MPD (127.0.0.1:6600) whose only output is PulseAudio (Alpine doesn't package gmrender).
 
 **The renderers must be told which interface to announce on.** `10-pulseaudio-config` writes `upnpiface` into both renderer configs, from `UPNP_IFACE` or else from whichever interface carries the default route. Left to itself libupnpp takes the lowest-indexed interface that has an address, and under host networking that is `docker0`: on the Pi endpoints `docker0` is ifindex 3 against `wlan0`'s 4, so both rooms spent an unknown length of time announcing themselves at `172.17.0.1`, invisible to every control point on the LAN, while `.126` worked purely by luck with `eno1` at ifindex 2 ahead of `docker0` at 11. **No port check can catch this** — libupnpp binds its HTTP port to `0.0.0.0` regardless, so the only symptom is that nothing answers an SSDP `M-SEARCH` for `urn:schemas-upnp-org:device:MediaRenderer:1`, which is the way to verify it. libupnpp also binds and fixes its announce address once at startup, so both `upmpdcli` run scripts wait for the configured interface to carry an IPv4 address before `exec`ing and exit (letting s6 retry) if it never does — on the Pis, WiFi associates after Docker has already started the container.

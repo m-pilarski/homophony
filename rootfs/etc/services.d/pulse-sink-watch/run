@@ -51,7 +51,10 @@ move_sink_inputs() {
 load_alsa_sink() {
   local sink_name="$1"
 
-  pactl load-module module-alsa-sink device="${ALSA_DEVICE}" sink_name="${sink_name}" >/dev/null
+  # tsched must match 10-pulseaudio-config, or a DAC reconnect quietly rebuilds
+  # the sink with timer scheduling and the rate-switch fault comes back.
+  pactl load-module module-alsa-sink device="${ALSA_DEVICE}" sink_name="${sink_name}" \
+    tsched="${PULSE_TSCHED:-0}" >/dev/null
 }
 
 load_mono_remap_sink() {
