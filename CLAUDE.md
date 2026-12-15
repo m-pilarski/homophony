@@ -91,7 +91,7 @@ One volume and mute per room (`ENABLE_ROOM_VOLUME`, default on; ignored for `ALS
 
 - **UPnP**: upmpdcli `externalvolumecontrol` with `onvolumechange`/`getexternalvolume` → `homophony-volume`. UPnP mute arrives as volume 0, then the premute volume — upmpdcli's own logic.
 - **Snapcast**: snapclient `--mixer script:/usr/local/bin/homophony-volume` (called with `--volume <0.0-1.0> --mute <bool>`), so this client's volume in the Snapcast app and in HA's Snapcast entity *is* the room volume.
-- **Spotify**: spotifyd `--volume-controller none` plus `--onevent` hook on `PLAYER_EVENT=volumeset` (`VOLUME` is 0–65535). **Not yet verified against a live session.**
+- **Spotify**: spotifyd `--volume-controller none` plus `--onevent` hook on `PLAYER_EVENT=volumeset` (`VOLUME` is 0–65535). Verified against a live session on Schlafzimmer (2026-12-15): the app's slider sets the room volume.
 
 Only the room endpoints are linked. The multiroom clones (and a room endpoint routed with `UPNP_DEVICE`/`SPOTIFYD_DEVICE=snapcast`) keep their own volume, which works as a house-wide source level.
 
@@ -103,9 +103,11 @@ The hooks never touch PulseAudio. **upmpdcli drops to its own user, which cannot
 
 Setting a volume from UPnP or Spotify unmutes the room: neither can see the mute, so a volume change is their only way to undo it.
 
-### Stop endpoint
+### Control endpoint
 
-`control` serves `homophony-control` on `CONTROL_PORT` (1790) through busybox `nc -lk -e`, one handler per connection, for Home Assistant's Stop buttons (`rest_command`). `POST /stop` ends the room's playback rather than pausing it; in server mode `POST /stop/multiroom` does the same for the house stream's sources (mpd-multiroom, spotifyd-multiroom):
+`control` serves `homophony-control` on `CONTROL_PORT` (1790) through busybox `nc -lk -e`, one handler per connection, for Home Assistant: its Stop buttons (`rest_command`), and the Spotify half of its per-room "now playing" players. Spotify Connect gives HA no view of a receiver, so `GET /spotify` reports spotifyd's MPRIS `PlaybackStatus` and `Metadata` as JSON (`idle` while no client is connected, since spotifyd is only on the bus then) and `POST /spotify/<play|pause|play-pause|next|previous>` calls the matching MPRIS method; in server mode `/spotify/multiroom` does the same for spotifyd-multiroom on its own bus. The Metadata dict is parsed out of `dbus-send --print-reply` with awk, the only DBus client in the image; a string runs from its first quote to its last, because dbus-send does not escape quotes inside titles. `Content-Length` is counted in bytes (`LC_ALL=C`), since titles are UTF-8.
+
+Stop: `POST /stop` ends the room's playback rather than pausing it; in server mode `POST /stop/multiroom` does the same for the house stream's sources (mpd-multiroom, spotifyd-multiroom):
 
 - **UPnP**: upmpdcli down, MPD `stop` + `clear`, upmpdcli up. **Stopping MPD under a running upmpdcli does not work**: the phone's control point keeps its own queue, takes a STOPPED it didn't ask for as the end of the track and sends the next one within a second — each press skipped a track on Wohnzimmer. With the renderer gone for `CONTROL_UPNP_HOLD_SECONDS` (5) the control point (Symfonium here) loses it, and the cleared queue means it comes back with no media.
 - **Spotify**: `s6-svc -r` on spotifyd. A Connect receiver has no way to end a session, and a pause leaves the phone holding the device; a restart drops the connection.

@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # One HTTP request on the control port, served by the control service through
-# `nc -lk -e`, so stdin and stdout are the connection. It ends playback rather
-# than pausing it, for a Stop button in Home Assistant:
+# `nc -lk -e`, so stdin and stdout are the connection. For Home Assistant: its
+# Stop buttons, and the Spotify half of its per-room "now playing" players, since
+# Spotify Connect gives HA no other view of a receiver.
 #
-#   POST /stop             this room's endpoints: UPnP and Spotify
-#   POST /stop/multiroom   the house stream's sources (server mode only)
+#   POST /stop                     end this room's UPnP and Spotify playback
+#   POST /stop/multiroom           the same for the house stream's sources
+#   GET  /spotify                  this room's Spotify: state and track, as JSON
+#   POST /spotify/<command>        play, pause, play-pause, next or previous
+#   GET  /spotify/multiroom        the same for the house stream's spotifyd
+#   POST /spotify/multiroom/<command>
 #
+# The multiroom paths exist only in server mode.
+#
+# Stop ends playback rather than pausing it.
 # UPnP: upmpdcli is taken down first, then MPD stops and its queue is cleared,
 # then upmpdcli comes back. Stopping MPD under a running upmpdcli is not enough:
 # the phone's control point keeps its own queue, reads a STOPPED it did not ask
@@ -22,9 +30,12 @@
 # stream, which /stop/multiroom ends at its source.
 set -uo pipefail
 
+# respond <status> <body> [content type]
 respond() {
-  printf 'HTTP/1.0 %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s\n' \
-    "$1" $(( ${#2} + 1 )) "$2"
+  local LC_ALL=C  # so ${#2} counts bytes: titles are UTF-8
+
+  printf 'HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s\n' \
+    "$1" "${3:-text/plain}" $(( ${#2} + 1 )) "$2"
 }
 
 mpd_stop() {
@@ -63,29 +74,133 @@ stop() {
   [ "${#failed[@]}" -eq 0 ]
 }
 
+# spotifyd is on its bus only while a client is connected.
+mpris_dest() {
+  DBUS_SESSION_BUS_ADDRESS="$1" dbus-send --session --print-reply \
+    --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null \
+    | grep -o '"org\.mpris\.MediaPlayer2\.spotifyd[^"]*"' | tr -d '"' | head -n 1
+}
+
+mpris_get() {
+  DBUS_SESSION_BUS_ADDRESS="$1" dbus-send --session --print-reply --dest="$2" /org/mpris/MediaPlayer2 \
+    org.freedesktop.DBus.Properties.Get string:org.mpris.MediaPlayer2.Player "string:$3" 2>/dev/null
+}
+
+# spotify_status <bus>: {"state": "playing|paused|idle", "title", "artist",
+# "album", "art_url", "duration"} -- idle with no client connected.
+spotify_status() {
+  local dest status state=idle
+
+  dest="$(mpris_dest "$1")"
+  if [ -n "${dest}" ]; then
+    status="$(mpris_get "$1" "${dest}" PlaybackStatus | grep -o '"[A-Za-z]*"' | tr -d '"')"
+    case "${status}" in
+      Playing) state=playing ;;
+      Paused) state=paused ;;
+    esac
+  fi
+  if [ "${state}" = "idle" ]; then
+    printf '{"state":"idle"}'
+    return
+  fi
+
+  # dbus-send prints the Metadata dict one value per line; flatten it to
+  # key<TAB>value, one line per array element. Strings run from the first quote
+  # to the last, so a title with quotes in it survives.
+  mpris_get "$1" "${dest}" Metadata | awk '
+    function val(s) { sub(/^[^"]*"/, "", s); sub(/"[^"]*$/, "", s); return s }
+    /dict entry\(/ { key = ""; want = 1; next }
+    want && /^ *string "/ { key = val($0); want = 0; next }
+    key != "" && /variant +array \[/ { inarray = 1; next }
+    key != "" && inarray && /^ *string "/ { print key "\t" val($0); next }
+    key != "" && inarray && /^ *\]/ { inarray = 0; key = ""; next }
+    key != "" && /variant +(string|object path) "/ { print key "\t" val($0); key = ""; next }
+    key != "" && /variant +(u?int(32|64)|double) / { print key "\t" $NF; key = ""; next }
+  ' | jq -Rnc --arg state "${state}" '
+    [inputs | split("\t") | {key: .[0], value: (.[1:] | join("\t"))}] as $m
+    | def all($k): [$m[] | select(.key == $k) | .value];
+    {state: $state,
+     title: (all("xesam:title") | first),
+     artist: (all("xesam:artist") | if length > 0 then join(", ") else null end),
+     album: (all("xesam:album") | first),
+     art_url: (all("mpris:artUrl") | first),
+     duration: (all("mpris:length") | first | if . then (tonumber / 1000000 | floor) else null end)}'
+}
+
+# spotify_command <bus> <command>
+spotify_command() {
+  local dest method
+
+  case "$2" in
+    play) method=Play ;;
+    pause) method=Pause ;;
+    play-pause) method=PlayPause ;;
+    next) method=Next ;;
+    previous) method=Previous ;;
+    *) return 2 ;;
+  esac
+  dest="$(mpris_dest "$1")"
+  [ -n "${dest}" ] || return 1
+  DBUS_SESSION_BUS_ADDRESS="$1" dbus-send --session --type=method_call --dest="${dest}" \
+    /org/mpris/MediaPlayer2 "org.mpris.MediaPlayer2.Player.${method}" 2>/dev/null
+}
+
 IFS=' ' read -r -t 5 method path _ || exit 0
 # Drain the headers; the body, if any, is ignored.
 while IFS= read -r -t 5 line && [ -n "${line%$'\r'}" ]; do :; done
 
+multiroom_only() {
+  if [ "${ENABLE_SNAPSERVER:-0}" != "1" ]; then
+    respond "404 Not Found" "no house stream here: ENABLE_SNAPSERVER is off"
+    exit 0
+  fi
+}
+
+require() {
+  if [ "${method}" != "$1" ]; then
+    respond "405 Method Not Allowed" "$1 ${path}"
+    exit 0
+  fi
+}
+
+# spotify <bus> [command]
+spotify() {
+  if [ "${ENABLE_SPOTIFY:-1}" != "1" ]; then
+    respond "404 Not Found" "Spotify is off: ENABLE_SPOTIFY"
+    exit 0
+  fi
+  if [ -z "${2:-}" ]; then
+    require GET
+    respond "200 OK" "$(spotify_status "$1")" application/json
+    exit 0
+  fi
+  require POST
+  spotify_command "$1" "$2"
+  case $? in
+    0) respond "200 OK" "$2" ;;
+    1) respond "409 Conflict" "no Spotify client connected" ;;
+    *) respond "404 Not Found" "play, pause, play-pause, next or previous" ;;
+  esac
+  exit 0
+}
+
 case "${path}" in
   /stop) target=room ;;
   /stop/multiroom)
-    if [ "${ENABLE_SNAPSERVER:-0}" != "1" ]; then
-      respond "404 Not Found" "no house stream here: ENABLE_SNAPSERVER is off"
-      exit 0
-    fi
+    multiroom_only
     target=multiroom
     ;;
+  /spotify) spotify "${DBUS_SESSION_BUS_ADDRESS}" ;;
+  /spotify/multiroom) multiroom_only; spotify "${DBUS_MULTIROOM_BUS_ADDRESS}" ;;
+  /spotify/multiroom/*) multiroom_only; spotify "${DBUS_MULTIROOM_BUS_ADDRESS}" "${path#/spotify/multiroom/}" ;;
+  /spotify/*) spotify "${DBUS_SESSION_BUS_ADDRESS}" "${path#/spotify/}" ;;
   *)
-    respond "404 Not Found" "POST /stop or /stop/multiroom"
+    respond "404 Not Found" "POST /stop, GET /spotify, POST /spotify/<command>, each also under /multiroom"
     exit 0
     ;;
 esac
 
-if [ "${method}" != "POST" ]; then
-  respond "405 Method Not Allowed" "POST ${path}"
-  exit 0
-fi
+require POST
 
 if [ "${target}" = "room" ]; then
   result="$(stop 6600 upmpdcli spotifyd)" && status="200 OK" || status="500 Internal Server Error"
