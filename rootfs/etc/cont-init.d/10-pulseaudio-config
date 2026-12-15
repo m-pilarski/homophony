@@ -77,6 +77,11 @@ if [ "${ENABLE_SNAPSERVER:-0}" = "1" ]; then
   SNAPSERVER_SINK_CONFIG="load-module module-pipe-sink file=${SNAPSERVER_FIFO} sink_name=${SNAPCAST_SINK_NAME} format=s16le rate=48000 channels=2 sink_properties=device.description=Snapcast"
 fi
 
+SPOTIFY_VOLUME_SINK_CONFIG=""
+if homophony_room_volume_spotify_linked; then
+  SPOTIFY_VOLUME_SINK_CONFIG="load-module module-null-sink sink_name=${ROOM_VOLUME_SPOTIFY_SINK} sink_properties=device.description=Spotify-volume"
+fi
+
 mkdir -p "${PULSE_DIR}" \
   "${RUNTIME_DIR}" \
   /run/mpd \
@@ -122,11 +127,6 @@ load-module module-always-sink
 
 ${DEFAULT_SINK_CONFIG}
 EOF
-
-SPOTIFY_VOLUME_SINK_CONFIG=""
-if homophony_room_volume_spotify_linked; then
-  SPOTIFY_VOLUME_SINK_CONFIG="load-module module-null-sink sink_name=${ROOM_VOLUME_SPOTIFY_SINK} sink_properties=device.description=Spotify-volume"
-fi
 
 MPD_SINK_CONFIG=""
 if [ -n "${UPNP_DEVICE:-}" ]; then
