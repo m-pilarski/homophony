@@ -15,6 +15,9 @@ ROOM_VOLUME_SINK="audio_output"
 ROOM_VOLUME_STATE="/var/lib/homophony/room-volume"
 ROOM_VOLUME_RUN="/run/homophony/volume"
 ROOM_VOLUME_FIFO="${ROOM_VOLUME_RUN}/requests"
+# A null sink that only holds a number: spotifyd's mixer (see the spotifyd run
+# script), which room-volume keeps at the room volume.
+ROOM_VOLUME_SPOTIFY_SINK="spotify_volume"
 
 # ALSA_SINK=auto has no fixed audio_output sink to hold the volume.
 homophony_room_volume_enabled() {
@@ -25,6 +28,12 @@ homophony_room_volume_enabled() {
 homophony_room_volume_upnp_linked() {
   homophony_room_volume_enabled && [ "${ENABLE_UPNP:-1}" = "1" ] \
     && { [ -z "${UPNP_DEVICE:-}" ] || [ "${UPNP_DEVICE}" = "${ROOM_VOLUME_SINK}" ]; }
+}
+
+# Likewise only a Spotify receiver that plays into the room.
+homophony_room_volume_spotify_linked() {
+  homophony_room_volume_enabled && [ "${ENABLE_SPOTIFY:-1}" = "1" ] \
+    && [ "${SPOTIFYD_DEVICE:-audio_output}" = "${ROOM_VOLUME_SINK}" ]
 }
 
 # Prints "<sink index> <percent> <mute 0|1>", or fails if the sink is missing.

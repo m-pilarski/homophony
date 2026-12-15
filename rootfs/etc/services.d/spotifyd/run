@@ -44,9 +44,27 @@ fi
 # With room volume on, the Spotify volume is the room's volume: spotifyd leaves
 # its stream at full scale and reports volume changes to homophony-volume. Only
 # while it plays into the room, not when routed into the house stream.
-volume_args=( --volume-controller soft-volume )
-if homophony_room_volume_enabled && [ "${SPOTIFYD_DEVICE:-audio_output}" = "${ROOM_VOLUME_SINK}" ]; then
-  volume_args=( --volume-controller none --onevent "/usr/local/bin/homophony-volume spotifyd" )
+#
+# Its mixer is the spotify_volume null sink, through the ALSA pulse plugin's
+# Master control: a sink nobody hears, which room-volume keeps at the room
+# volume. spotifyd reads its volume back from its mixer on every start and
+# resume, and reports it as a volume change:
+# - with --volume-controller none there is nothing to read back, so it reported
+#   65535 and every pause/resume threw the room to 100% (Schlafzimmer,
+#   2026-12-15);
+# - with the room sink itself as the mixer, spotifyd wrote its initial volume
+#   straight into the room on every login, 32% to 90% with nothing said in the
+#   log.
+# Initial volume and all, the null sink takes those writes harmlessly.
+volume_args=( --volume-controller soft-volume --initial-volume "${SPOTIFY_INITIAL_VOLUME:-70}" )
+if homophony_room_volume_spotify_linked; then
+  # Start from the room volume, so there is nothing for room-volume to correct.
+  initial="${SPOTIFY_INITIAL_VOLUME:-70}"
+  read -r saved _ < <(room_volume_saved) && initial="${saved}"
+  volume_args=(
+    --volume-controller alsa-linear --mixer "pulse:${ROOM_VOLUME_SPOTIFY_SINK}" --control Master
+    --initial-volume "${initial}"
+  )
 fi
 
 exec spotifyd \
@@ -59,7 +77,7 @@ exec spotifyd \
   --bitrate "${SPOTIFY_BITRATE:-320}" \
   --audio-format "${SPOTIFY_AUDIO_FORMAT:-s16}" \
   "${volume_args[@]}" \
+  --onevent "/usr/local/bin/homophony-spotify-event room" \
   --volume-normalisation=true \
-  --initial-volume "${SPOTIFY_INITIAL_VOLUME:-70}" \
   "${mpris_args[@]}" \
   "${extra_args[@]}"

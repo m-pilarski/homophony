@@ -117,6 +117,18 @@ push_spotify() {
   fi
 }
 
+# spotifyd's mixer, the null sink it reads its volume back from on every start
+# and resume. Kept at the room volume, so what it reports is the room's volume
+# and not whatever it last wrote there itself, such as its initial volume.
+sync_spotify_mixer() {
+  local have
+
+  have="$(pactl --format=json list sinks 2>/dev/null | jq -r --arg sink "${ROOM_VOLUME_SPOTIFY_SINK}" '
+    .[] | select(.name == $sink) | .volume | to_entries[0].value.value_percent | rtrimstr("%")')" || true
+  [ -n "${have}" ] && [ "${have}" != "$1" ] || return 0
+  pactl set-sink-volume "${ROOM_VOLUME_SPOTIFY_SINK}" "$1%" 2>/dev/null || true
+}
+
 # handle_request <source> <percent> <mute>, as written by homophony-volume
 handle_request() {
   local source="$1" pct="${2:-}" mute="${3:-0}" kpct kmute
@@ -186,6 +198,9 @@ reconcile() {
     push_mpd "${pct}" "${mute}"
   fi
 
+  if homophony_room_volume_spotify_linked; then
+    sync_spotify_mixer "${pct}"
+  fi
   if spotify_linked; then
     push_spotify "${pct}"
   fi

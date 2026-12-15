@@ -117,10 +117,16 @@ cat > /etc/pulse/default.pa <<EOF
 load-module module-native-protocol-unix socket=${PULSE_DIR}/native auth-anonymous=1
 ${SINK_CONFIG}
 ${SNAPSERVER_SINK_CONFIG}
+${SPOTIFY_VOLUME_SINK_CONFIG}
 load-module module-always-sink
 
 ${DEFAULT_SINK_CONFIG}
 EOF
+
+SPOTIFY_VOLUME_SINK_CONFIG=""
+if homophony_room_volume_spotify_linked; then
+  SPOTIFY_VOLUME_SINK_CONFIG="load-module module-null-sink sink_name=${ROOM_VOLUME_SPOTIFY_SINK} sink_properties=device.description=Spotify-volume"
+fi
 
 MPD_SINK_CONFIG=""
 if [ -n "${UPNP_DEVICE:-}" ]; then

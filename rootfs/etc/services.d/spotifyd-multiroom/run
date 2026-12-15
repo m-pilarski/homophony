@@ -57,5 +57,6 @@ exec spotifyd \
   --volume-controller soft-volume \
   --volume-normalisation=true \
   --initial-volume "${MULTIROOM_SPOTIFY_INITIAL_VOLUME:-100}" \
+  --onevent "/usr/local/bin/homophony-spotify-event multiroom" \
   "${mpris_args[@]}" \
   "${extra_args[@]}"

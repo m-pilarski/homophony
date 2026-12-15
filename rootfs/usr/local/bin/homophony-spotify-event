@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# spotifyd's --onevent hook, for both receivers:
+#
+#   homophony-spotify-event room        the room's spotifyd
+#   homophony-spotify-event multiroom   the house stream's spotifyd
+#
+# spotifyd passes the event in PLAYER_EVENT (and VOLUME for volumeset).
+#
+# A volume change on the room's receiver goes to homophony-volume, which makes it
+# the room volume. Playback changes are announced to SPOTIFY_NOTIFY_URL, if set:
+# Home Assistant otherwise sees Spotify only by polling GET /spotify, so its card
+# trailed play and pause by up to the poll interval. The POST carries no state,
+# only {"room": ROOM_NAME, "instance": "room|multiroom"}, and the receiver reads
+# the state back from the control service.
+set -uo pipefail
+
+source /usr/local/lib/homophony/volume.sh
+
+instance="${1:-room}"
+
+case "${PLAYER_EVENT:-}" in
+  volumeset)
+    if [ "${instance}" = "room" ] && homophony_room_volume_spotify_linked; then
+      exec /usr/local/bin/homophony-volume spotifyd
+    fi
+    exit 0
+    ;;
+  start | play | pause | stop | change | endoftrack | sessiondisconnected | clientchanged) ;;
+  *) exit 0 ;;
+esac
+
+[ -n "${SPOTIFY_NOTIFY_URL:-}" ] || exit 0
+
+body="$(jq -nc --arg room "${ROOM_NAME:-}" --arg instance "${instance}" \
+  '{room: $room, instance: $instance}')"
+# In the background: spotifyd waits for its hook, and Home Assistant may be slow
+# or down.
+wget -q -T 3 -O /dev/null --header 'Content-Type: application/json' \
+  --post-data "${body}" "${SPOTIFY_NOTIFY_URL}" >/dev/null 2>&1 &
+exit 0
